@@ -8,26 +8,28 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-sys.path.insert(0, str(ROOT / "irodori"))
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--setup-check", action="store_true")
+    parser.add_argument("--v5", action="store_true")
     args = parser.parse_args()
+    from model_profiles import DEFAULT_MODEL, V5_MODEL, upstream_path
+
+    upstream = upstream_path(ROOT, V5_MODEL if args.v5 else DEFAULT_MODEL)
+    sys.path.insert(0, str(upstream))
     print("Python: " + sys.version.split()[0])
     print("Platform: " + sys.platform)
     errors = []
     for name in [
         "torch",
         "torchaudio",
-        "gradio",
         "soundfile",
-        "faster_whisper",
         "dacvae",
         "audiotools",
         "irodori_tts",
-    ]:
+    ] + (["torchdata"] if args.v5 else ["gradio", "faster_whisper"]):
         try:
             importlib.import_module(name)
             print("[OK] " + name, flush=True)
@@ -60,8 +62,8 @@ def main():
         print("公式train.pyの起動確認...", flush=True)
         try:
             result = subprocess.run(
-                [sys.executable, str(ROOT / "irodori/train.py"), "--help"],
-                cwd=ROOT / "irodori",
+                [sys.executable, str(upstream / "train.py"), "--help"],
+                cwd=upstream,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",

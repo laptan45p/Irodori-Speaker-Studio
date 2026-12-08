@@ -12,7 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 UPSTREAM = ROOT / "irodori"
 sys.path.insert(0, str(UPSTREAM))
-from model_profiles import DEFAULT_MODEL, model_profile
+from model_profiles import DEFAULT_MODEL, V5_MODEL, V5_UPSTREAM_COMMIT, model_profile, upstream_path
 from segmentation import Word, acoustic_bounds, segment_words
 
 
@@ -107,6 +107,10 @@ def encode(job):
     from irodori_tts.codec import DACVAECodec
 
     cfg = read_json(job / "settings.json")
+    is_v5 = cfg.get("model_variant", DEFAULT_MODEL) == V5_MODEL
+    if is_v5:
+        from irodori_tts.text_normalization import normalize_text
+
     if not torch.cuda.is_available():
         raise RuntimeError(
             "CUDA GPUが見つかりません。分割はCPUでも可能ですが学習にはCUDAが必要です。"
@@ -127,10 +131,17 @@ def encode(job):
             torch.save(latent, job / name)
             record = {
                 "text": row["text"],
-                "caption": cfg["caption"],
                 "latent_path": name,
                 "num_frames": int(latent.shape[0]),
             }
+            if is_v5:
+                record["text"] = normalize_text(row["text"], preserve_tags=True).strip()
+                if not record["text"]:
+                    raise ValueError("文字起こしが空のクリップがあります: " + row["id"])
+                if cfg.get("caption"):
+                    record["style_captions"] = [cfg["caption"]]
+            else:
+                record["caption"] = cfg["caption"]
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
             print(f"DACVAE変換 {i + 1}/{len(rows)} ({latent.shape[0]} frames)", flush=True)
     temporary.replace(job / "manifest.jsonl")
@@ -148,6 +159,8 @@ def train(job):
         raise RuntimeError("CUDAとBF16対応GPUが必要です。")
     variant = cfg.get("model_variant", DEFAULT_MODEL)
     profile = model_profile(variant)
+    upstream = upstream_path(ROOT, variant)
+    is_v5 = variant == V5_MODEL
     checkpoint = cfg.get("checkpoint", "").strip()
     if checkpoint:
         checkpoint = str(Path(checkpoint).expanduser().resolve())
@@ -167,25 +180,48 @@ def train(job):
 
     if parse_quantization_metadata(metadata) is not None:
         raise ValueError("量子化モデルは学習には使用できません。")
+    raw_model_config = json.loads(metadata.get("config_json", "{}"))
+    if ("prefix_dim" in raw_model_config) != is_v5:
+        raise ValueError(f"指定モデルは{variant}の構成ではありません。学習モデルの選択とパスを確認してください。")
+    if is_v5 and raw_model_config.get("flow_parameterization", "rf_velocity") != "rf_velocity":
+        raise ValueError("v5-Smallの非量子化RF版model.safetensorsを指定してください。")
     valid_keys = {field.name for field in dataclasses.fields(ModelConfig)}
     from training_config import checkpoint_model, make_config
 
     model = checkpoint_model(metadata, valid_keys, variant)
-    train_cfg = yaml.safe_load(
-        (UPSTREAM / "configs/train_v4_small_speaker_inversion.yaml").read_text(encoding="utf-8")
-    )["train"]
+    recipe = "train_v5_small_speaker_inversion.yaml" if is_v5 else "train_v4_small_speaker_inversion.yaml"
+    defaults = yaml.safe_load((upstream / "configs" / recipe).read_text(encoding="utf-8"))
     records = [json.loads(line) for line in (job / "manifest.jsonl").read_text(encoding="utf-8").splitlines()]
-    # Retain context-priority long clips: raise frame and text limits instead of cropping.
-    from irodori_tts.tokenizer import PretrainedTextTokenizer
+    if not records:
+        raise ValueError("学習マニフェストが空です。")
+    if is_v5:
+        from irodori_tts.checkpoint import build_tokenizer, find_bundled_tokenizer
 
-    tokenizer = PretrainedTextTokenizer.from_pretrained(
-        model["text_tokenizer_repo"],
-        add_bos=model.get("text_add_bos", True),
-        revision=model.get("text_encoder_revision"),
-    )
+        tokenizer_dir = None
+        if metadata.get("text_encoder_config_json"):
+            tokenizer_dir = find_bundled_tokenizer(checkpoint, search_parent_dir=False)
+        tokenizer = build_tokenizer(ModelConfig(**model), tokenizer_dir=tokenizer_dir)
+    else:
+        from irodori_tts.tokenizer import PretrainedTextTokenizer
+
+        tokenizer = PretrainedTextTokenizer.from_pretrained(
+            model["text_tokenizer_repo"],
+            add_bos=model.get("text_add_bos", True),
+            revision=model.get("text_encoder_revision"),
+        )
     max_text = max(len(tokenizer.encode(r["text"])) for r in records)
-    generated = make_config(metadata, valid_keys, train_cfg, records, cfg, max_text)
-    train_cfg = generated["train"]
+    generated = make_config(
+        metadata, valid_keys, defaults["train"], records, cfg, max_text, defaults.get("sampling")
+    )
+    embedding = None
+    if cfg.get("initial_embedding"):
+        embedding = Path(cfg["initial_embedding"]).expanduser().resolve()
+        if not embedding.is_file():
+            raise ValueError("追加学習用埋め込みファイルがありません。")
+        with safe_open(embedding, framework="pt", device="cpu") as f:
+            embedding_variant = (f.metadata() or {}).get("studio_model_variant")
+        if embedding_variant and embedding_variant != variant:
+            raise ValueError(f"指定した埋め込みは{embedding_variant}用です。{variant}で学習した埋め込みを指定してください。")
     output_dir = job / "output" / uuid.uuid4().hex[:12]
     output_dir.mkdir(parents=True)
     write_json(job / "training.json", {"output_dir": str(output_dir), "checkpoint": checkpoint,
@@ -198,7 +234,7 @@ def train(job):
             "model_repo": profile["repo"],
             "model_variant": variant,
             "checkpoint": checkpoint,
-            "upstream_commit": "89f9d8fbd4d51ea019867ee1197725ede1df13c5",
+            "upstream_commit": V5_UPSTREAM_COMMIT if is_v5 else "89f9d8fbd4d51ea019867ee1197725ede1df13c5",
             "samples": len(records),
             "settings": cfg,
         },
@@ -206,7 +242,7 @@ def train(job):
     command = [
         sys.executable,
         "-u",
-        str(UPSTREAM / "train.py"),
+        str(upstream / "train.py"),
         "--config",
         str(run_config),
         "--manifest",
@@ -218,13 +254,10 @@ def train(job):
         "--device",
         "cuda",
     ]
-    if cfg.get("initial_embedding"):
-        embedding = Path(cfg["initial_embedding"]).expanduser().resolve()
-        if not embedding.is_file():
-            raise ValueError("追加学習用埋め込みファイルがありません。")
+    if embedding is not None:
         command += ["--speaker-inversion-init-embedding", str(embedding)]
     print(
-        "話者埋め込みのみ学習します。最長音声のframe数: " + str(train_cfg["max_latent_steps"]),
+        "話者埋め込みのみ学習します。最長音声のframe数: " + str(max(r["num_frames"] for r in records)),
         flush=True,
     )
     setup_resume_environment(job, output_dir, command, checkpoint)
@@ -242,7 +275,10 @@ def training_identity(job, checkpoint):
         for line in (job / "manifest.jsonl").read_text(encoding="utf-8").splitlines()
     ]
     print("再開用に基盤モデルと素材の一致確認を行っています...", flush=True)
-    return {
+    training = read_json(job / "training.json")
+    variant = training.get("model_variant", DEFAULT_MODEL)
+    upstream = upstream_path(ROOT, variant)
+    context = {
         "base_sha256": studio_state.digest(checkpoint),
         "manifest_sha256": studio_state.digest(job / "manifest.jsonl"),
         "latents": {r["latent_path"]: studio_state.digest(job / r["latent_path"]) for r in records},
@@ -253,17 +289,29 @@ def training_identity(job, checkpoint):
             )
             for r in records
         },
-        "config_sha256": studio_state.digest(training_config_path(job, read_json(job / "training.json"))),
-        "trainer_sha256": studio_state.digest(UPSTREAM / "train.py"),
+        "config_sha256": studio_state.digest(training_config_path(job, training)),
+        "trainer_sha256": studio_state.digest(upstream / "train.py"),
         "extension_sha256": studio_state.digest(UPSTREAM / "studio_state.py"),
         "gpu": torch.cuda.get_device_name(0),
         "cuda": torch.version.cuda,
     }
+    if variant == V5_MODEL:
+        context["v5_bridge_sha256"] = studio_state.digest(ROOT / "v5_trainer.py")
+        context["v5_loop_sha256"] = studio_state.digest(upstream / "irodori_tts/training/loop.py")
+    return context
 
 
 def setup_resume_environment(job, output_dir, command, checkpoint):
     context = training_identity(job, checkpoint)
     record = read_json(job / "training.json")
+    if "--speaker-inversion-init-embedding" in command:
+        from safetensors import safe_open
+
+        embedding = command[command.index("--speaker-inversion-init-embedding") + 1]
+        with safe_open(embedding, framework="pt", device="cpu") as f:
+            expected_base = (f.metadata() or {}).get("studio_base_sha256")
+        if expected_base and expected_base != context["base_sha256"]:
+            raise ValueError("追加学習用の埋め込みと基盤モデルが一致しません。")
     from engine import project_name
     record.update(command=command, context=context, output_prefix=project_name(job) or "checkpoint")
     write_json(job / "training.json", record)
@@ -278,6 +326,7 @@ def setup_resume_environment(job, output_dir, command, checkpoint):
 def resume(job):
     from portability import output_path, resume_command, verify_context
     record = read_json(job / "training.json")
+    variant = record.get("model_variant", DEFAULT_MODEL)
     output = output_path(job, record)
     state = output / "resume_state.pt"
     if not state.is_file() or "command" not in record:
@@ -288,13 +337,12 @@ def resume(job):
         if request.get("checkpoint", "").strip():
             raise ValueError("移行先モデルのパスが見つかりません。")
         from huggingface_hub import snapshot_download
-        variant = record.get("model_variant", DEFAULT_MODEL)
         print(f"移行先で{variant}を取得します（キャッシュがあれば再利用）", flush=True)
         checkpoint = str(Path(snapshot_download(model_profile(variant)["repo"],
-                        allow_patterns=["model.safetensors"])) / "model.safetensors")
+                        allow_patterns=["model.safetensors", "tokenizer/*"])) / "model.safetensors")
     context = training_identity(job, checkpoint)
     changed = verify_context(record, context, request.get("allow_environment_change", False))
-    command = resume_command(record, job, checkpoint, ROOT, UPSTREAM, sys.executable)
+    command = resume_command(record, job, checkpoint, ROOT, upstream_path(ROOT, variant), sys.executable)
     if "--speaker-inversion-init-embedding" in command:
         initial_index = command.index("--speaker-inversion-init-embedding") + 1
         initial = command[initial_index]
@@ -331,13 +379,18 @@ def resume(job):
 
 def launch_trainer(command):
     command = list(command)
-    command = [str(ROOT / "named_trainer.py") if value == str(UPSTREAM / "train.py") else value
-               for value in command]
+    upstream = UPSTREAM
+    v5 = upstream_path(ROOT, V5_MODEL)
+    if command[2] == str(v5 / "train.py"):
+        command[2] = str(ROOT / "v5_trainer.py")
+        upstream = v5
+    elif command[2] == str(UPSTREAM / "train.py"):
+        command[2] = str(ROOT / "named_trainer.py")
     if sys.platform == "win32":
         # os.execv on Windows can lose the parent relationship needed for taskkill /T.
-        completed = subprocess.run(command, cwd=UPSTREAM, check=False)
+        completed = subprocess.run(command, cwd=upstream, check=False)
         raise SystemExit(completed.returncode)
-    os.chdir(UPSTREAM)
+    os.chdir(upstream)
     os.execv(sys.executable, command)
 
 
@@ -347,7 +400,12 @@ if __name__ == "__main__":
     parser.add_argument("job")
     args = parser.parse_args()
     try:
-        globals()[args.stage](Path(args.job).resolve())
+        job = Path(args.job).resolve()
+        if args.stage != "split":
+            record = read_json(job / ("training.json" if args.stage == "resume" else "settings.json"))
+            if record.get("model_variant", DEFAULT_MODEL) == V5_MODEL:
+                sys.path.insert(0, str(upstream_path(ROOT, V5_MODEL)))
+        globals()[args.stage](job)
     except Exception as error:
         from hf_access import access_failure_help
         help_text = access_failure_help(error)

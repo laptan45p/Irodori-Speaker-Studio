@@ -11,7 +11,7 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import engine
 import worker
-from model_profiles import DEFAULT_MODEL, MODEL_PROFILES, model_profile
+from model_profiles import DEFAULT_MODEL, MODEL_PROFILES, V5_MODEL, model_profile
 from training_config import make_config
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,7 +22,7 @@ def base_config(variant):
     return yaml.safe_load((ROOT / "irodori/configs" / filename).read_text(encoding="utf-8"))["model"]
 
 
-@pytest.mark.parametrize("variant", MODEL_PROFILES)
+@pytest.mark.parametrize("variant", [variant for variant in MODEL_PROFILES if variant != V5_MODEL])
 def test_architecture_and_duration_are_preserved(variant):
     model = base_config(variant)
     defaults = yaml.safe_load((ROOT / "irodori/configs/train_v4_small_speaker_inversion.yaml").read_text(encoding="utf-8"))["train"]
@@ -62,7 +62,7 @@ def test_ui_settings_restore_selection_including_legacy(variant, tmp_path, monke
     assert restored[-2] == "声"
 
 
-@pytest.mark.parametrize("variant", MODEL_PROFILES)
+@pytest.mark.parametrize("variant", [variant for variant in MODEL_PROFILES if variant != V5_MODEL])
 def test_worker_download_config_and_provenance(variant, tmp_path, monkeypatch):
     import torch
     from irodori_tts.tokenizer import PretrainedTextTokenizer
@@ -165,9 +165,13 @@ def test_ui_wires_selection_to_start_train_and_restore(tmp_path, monkeypatch):
     demo = app.build()
     selector = next(c for c in demo.blocks.values() if getattr(c, "label", None) == "学習モデル")
     assert selector.value == DEFAULT_MODEL
-    for callback in [app.prepare_start, app.train_existing]:
+    for callback in [app.prepare_start, app.prepare_existing_training]:
         fn = next(fn for fn in demo.fns.values() if fn.fn is callback)
         assert fn.inputs[-1] is selector
+    prepare = next(fn for fn in demo.fns.values() if fn.fn is app.prepare_existing_training)
+    train = next(fn for fn in demo.fns.values() if fn.fn is app.train_existing)
+    assert train.inputs == [prepare.outputs[-1]]
+    assert prepare.outputs[-1].stateful
     for callback in [app.load_selected, app.import_transfer]:
         fn = next(fn for fn in demo.fns.values() if fn.fn is callback)
         assert selector in fn.outputs

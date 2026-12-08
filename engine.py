@@ -10,7 +10,9 @@ import time
 import uuid
 from pathlib import Path
 
-from portability import output_path
+from model_profiles import DEFAULT_MODEL, MODEL_PROFILES, V5_MODEL, upstream_path
+from portability import basename, output_path
+from setup_client import environment_python
 
 ROOT = Path(__file__).resolve().parent
 JOBS = Path(os.environ.get("IRODORI_JOBS", ROOT / "projects")).resolve()
@@ -188,8 +190,16 @@ def run_stage(job_id, stage):
             stage_message(output, job_id, label + " 開始 / ログ: " + str(log))
             console = ConsoleLog(log, offset)
             console.forward()
+            python = sys.executable
+            if stage in ("encode", "train", "resume"):
+                record_path = job / ("training.json" if stage == "resume" else "settings.json")
+                if record_path.is_file() and read(record_path).get("model_variant", DEFAULT_MODEL) == V5_MODEL:
+                    v5_python = environment_python(upstream_path(ROOT, V5_MODEL))
+                    if not v5_python.is_file():
+                        raise RuntimeError("v5の学習環境がありません。setup.bat（Linuxでは setup_client.py）を実行してください。")
+                    python = str(v5_python)
             process = subprocess.Popen(
-                [sys.executable, "-u", str(ROOT / "worker.py"), stage, str(job)],
+                [python, "-u", str(ROOT / "worker.py"), stage, str(job)],
                 stdout=output,
                 stderr=subprocess.STDOUT,
                 **process_options(),
@@ -423,6 +433,41 @@ def save_table(job_id, values):
     return table(job_id)
 
 
+def copy_project_for_training(job_id, values, settings):
+    """Commit a separate project from the edited rows and their source recordings."""
+    import shutil
+    import tempfile
+
+    with LOCK:
+        if job_id in ACTIVE:
+            raise ValueError("処理を中断または終了してから別モデルで学習してください。")
+        source, rows, cache = _prepare_table(job_id, values)
+        target_id = uuid.uuid4().hex
+        destination = JOBS / target_id
+        suffix = f" ({settings['model_variant']})"
+        name = (settings["project_name"] or "名称未設定")[: 80 - len(suffix)] + suffix
+        settings = dict(settings)
+        settings.pop("project_name")
+        settings["sources"] = [
+            str(destination / "input" / basename(path)) for path in settings.get("sources", [])
+        ]
+        with tempfile.TemporaryDirectory(prefix=".training-", dir=JOBS) as temporary:
+            staging = Path(temporary) / target_id
+            staging.mkdir()
+            for folder in ("input", "sources", "asr"):
+                if (source / folder).is_dir():
+                    shutil.copytree(source / folder, staging / folder)
+            for folder in ("clips", "latents", "output"):
+                (staging / folder).mkdir()
+            if (source / "warnings.json").is_file():
+                shutil.copy2(source / "warnings.json", staging / "warnings.json")
+            _commit_rows(staging, rows, cache)
+            write(staging / "settings.json", settings)
+            write(staging / "project.json", {"name": name})
+            staging.rename(destination)
+    return target_id, name
+
+
 def split_clip(job_id, values, clip_id, split_seconds, left_text, right_text):
     """Split edited material at one sample boundary, preserving its source."""
     with LOCK:
@@ -468,8 +513,7 @@ def bundle(job_id, portable=False):
             "rows.json",
             "warnings.json",
             "manifest.jsonl",
-            "train_large_speaker.yaml",
-            "train_small_speaker.yaml",
+            *(profile["config_file"] for profile in MODEL_PROFILES.values()),
             "provenance.json",
             "training.json",
             "run.log",
@@ -522,7 +566,6 @@ def import_project(archive):
         settings = read(Path(staging) / "settings.json")
         job_id = uuid.uuid4().hex
         destination = JOBS / job_id
-        from portability import basename
         settings["sources"] = [str(destination / "input" / basename(p)) for p in settings.get("sources", [])]
         if settings.get("checkpoint") and not Path(settings["checkpoint"]).is_file():
             settings["checkpoint"] = ""
