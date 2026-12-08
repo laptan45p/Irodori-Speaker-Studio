@@ -31,6 +31,30 @@ def test_known_legacy_extension_upgrade_keeps_other_identity_checks():
             verify_context(saved,bad)
 
 
+@pytest.mark.parametrize("legacy_hash", [
+    "a5fa82dd3fb3373845869900ec675006077c2f1532dc3ebd1e173e82563f6e82",
+    "4294a8563223bd6073e0cb2e1efcaae598c87af78e9e2415716c0339120d58b7",
+])
+def test_v5_save_fix_upgrade_preserves_other_identity_checks(legacy_hash):
+    import hashlib
+
+    installed = Path(__file__).resolve().parents[1] / "v5_trainer.py"
+    current = {"v5_bridge_sha256": hashlib.sha256(installed.read_bytes()).hexdigest(),
+               "base_sha256": "base", "manifest_sha256": "manifest",
+               "config_sha256": "config", "trainer_sha256": "trainer",
+               "v5_loop_sha256": "loop", "gpu": "same", "cuda": "same"}
+    legacy = dict(current, v5_bridge_sha256=legacy_hash)
+    saved = {"context": legacy}
+    assert not verify_context(saved, current)
+    assert saved["context"] == legacy
+    for field in ["base_sha256", "manifest_sha256", "config_sha256", "trainer_sha256",
+                  "v5_loop_sha256", "v5_bridge_sha256"]:
+        with pytest.raises(ValueError, match="変更"):
+            verify_context(saved, dict(current, **{field: "changed"}))
+    with pytest.raises(ValueError, match="変更"):
+        verify_context({"context": dict(legacy, v5_bridge_sha256="unknown")}, current)
+
+
 def record(job):
     output = job / "output/abcdef123456"
     output.mkdir()
