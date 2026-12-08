@@ -4,6 +4,11 @@ from pathlib import Path
 from model_profiles import DEFAULT_MODEL, model_profile
 
 LEGACY_RESUME_EXTENSION = "7b290557a8f7eb7076f65c0d2b0af43410afb63493e4c669215a0b24e71de8a0"
+LEGACY_V5_SAVE_BRIDGES = {
+    # v0.1.8 bridge with LF / CRLF line endings; only file serialization changes.
+    "a5fa82dd3fb3373845869900ec675006077c2f1532dc3ebd1e173e82563f6e82",
+    "4294a8563223bd6073e0cb2e1efcaae598c87af78e9e2415716c0339120d58b7",
+}
 
 
 def basename(value):
@@ -44,6 +49,13 @@ def verify_context(record, current, allow_environment_change=False):
         return {k: v for k, v in value.items() if k not in {"gpu", "cuda"}}
     original = essential(record["context"])
     actual = essential(current)
+    if original.get("v5_bridge_sha256") in LEGACY_V5_SAVE_BRIDGES:
+        import hashlib
+        installed = Path(__file__).resolve().parent / "v5_trainer.py"
+        if actual.get("v5_bridge_sha256") == hashlib.sha256(installed.read_bytes()).hexdigest():
+            # Keep every model/data/config/loop check and the state's original
+            # context; the known bridge upgrade changes serialization only.
+            original["v5_bridge_sha256"] = actual["v5_bridge_sha256"]
     if original.get("extension_sha256") == LEGACY_RESUME_EXTENSION:
         import hashlib
         installed = Path(__file__).resolve().parent / "irodori/studio_state.py"

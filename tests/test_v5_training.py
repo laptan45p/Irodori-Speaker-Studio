@@ -116,7 +116,7 @@ def test_failed_v5_training_preserves_legacy_project_and_its_resume_state(tmp_pa
 
 def test_v5_cpu_training_pause_resume_and_warm_start(tmp_path):
     upstream = upstream_path(ROOT, V5_MODEL)
-    python = environment_python(upstream)
+    python = Path(os.environ.get("IRODORI_V5_TEST_PYTHON", str(environment_python(upstream))))
     if not python.is_file():
         pytest.skip("v5 backend is not installed")
     fixture = r"""
@@ -178,6 +178,16 @@ train = dict(batch_size=1, num_workers=0, precision="fp32", max_steps=4, log_eve
         return out
 
     uninterrupted = train("uninterrupted")
+    assert json.loads((uninterrupted / "resume_info.json").read_text())["step"] == 4
+    assert not list(uninterrupted.glob(".*.tmp"))
+    from safetensors import safe_open
+
+    for filename in ["話者_0000002.speaker.safetensors", "話者_0000004.speaker.safetensors",
+                     "話者_final.speaker.safetensors"]:
+        with safe_open(uninterrupted / filename, framework="np") as saved:
+            assert saved.metadata() == {
+                "studio_model_variant": V5_MODEL, "studio_base_sha256": "test",
+            }
     pause.touch()
     paused = train("interrupted")
     assert pause.with_suffix(".request.complete").read_text() == "1"
@@ -187,11 +197,76 @@ train = dict(batch_size=1, num_workers=0, precision="fp32", max_steps=4, log_eve
     resumed = train("resumed", relocated, resume=paused / "resume_state.pt")
     original = uninterrupted / "話者_final.speaker.safetensors"
     restored = resumed / original.name
-    from safetensors import safe_open
-
     with safe_open(original, framework="np") as a, safe_open(restored, framework="np") as b:
         assert a.metadata() == b.metadata() == {
             "studio_model_variant": V5_MODEL, "studio_base_sha256": "test",
         }
         assert (a.get_tensor(a.keys()[0]) == b.get_tensor(b.keys()[0])).all()
     assert (train("additional", initial=restored) / original.name).is_file()
+
+
+def test_v5_failed_write_keeps_previous_checkpoint_and_resume_state(tmp_path):
+    upstream = upstream_path(ROOT, V5_MODEL)
+    python = Path(os.environ.get("IRODORI_V5_TEST_PYTHON", str(environment_python(upstream))))
+    if not python.is_file():
+        pytest.skip("v5 backend is not installed")
+    script = r"""
+import json, sys
+from pathlib import Path
+from types import SimpleNamespace
+import torch
+import safetensors.torch as st
+from safetensors import safe_open
+from irodori_tts.config import ModelConfig, TrainConfig
+from irodori_tts.speaker_inversion import SpeakerInversionEmbedding
+import v5_trainer
+
+root = Path(sys.argv[1])
+model = torch.nn.Module()
+model.speaker_inversion = SpeakerInversionEmbedding(num_tokens=2, speaker_dim=4, init_std=0.02)
+real_save = st.save_file
+failure = False
+def save(tensors, filename, **kwargs):
+    if failure:
+        Path(filename).write_bytes(b'incomplete')
+        raise OSError('injected serialization failure')
+    real_save(tensors, filename, **kwargs)
+st.save_file = save
+backend = SimpleNamespace(Trainer=object)
+v5_trainer.install(backend, '話者')
+trainer = backend.Trainer.__new__(backend.Trainer)
+trainer.raw_model = model
+trainer.optimizer = torch.optim.AdamW(model.parameters())
+trainer.scheduler = None
+trainer.model_cfg = ModelConfig()
+trainer.train_cfg = TrainConfig(speaker_inversion_enabled=True, max_steps=4)
+trainer.step = 2
+trainer.data = SimpleNamespace(loader=SimpleNamespace(generator=torch.Generator().manual_seed(1)))
+path = root / 'checkpoint_pause.speaker.safetensors'
+trainer._save_checkpoint(path, {}, {})
+target = root / '話者_pause.speaker.safetensors'
+before = {p.name: p.read_bytes() for p in root.iterdir() if p.is_file()}
+failure = True
+try:
+    trainer._save_checkpoint(path, {}, {})
+except OSError as error:
+    assert 'injected' in str(error)
+else:
+    raise AssertionError('serialization failure was swallowed')
+assert {p.name: p.read_bytes() for p in root.iterdir() if p.is_file()} == before
+failure = False
+trainer.step = 3
+trainer._save_checkpoint(path, {}, {})
+assert not list(root.glob('.*.tmp'))
+assert json.loads((root / 'resume_info.json').read_text())['step'] == 3
+with safe_open(target, framework='pt') as saved:
+    assert saved.metadata() == {'studio_model_variant':'v5-Small', 'studio_base_sha256':'test'}
+    assert torch.equal(saved.get_tensor('speaker_embedding'), model.speaker_inversion.embedding.detach())
+"""
+    environment = {**os.environ, "HF_HUB_OFFLINE": "1", "OMP_NUM_THREADS": "1",
+                   "PYTHONPATH": os.pathsep.join([str(upstream), str(ROOT)]),
+                   "STUDIO_STATE_DIR": str(tmp_path), "STUDIO_PAUSE_FILE": str(tmp_path / "pause"),
+                   "STUDIO_CONTEXT": '{"base_sha256":"test"}'}
+    result = subprocess.run([str(python), "-c", script, str(tmp_path)], cwd=upstream,
+                            env=environment, capture_output=True, text=True, timeout=90)
+    assert result.returncode == 0, result.stdout + result.stderr

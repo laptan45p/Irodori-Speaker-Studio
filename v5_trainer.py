@@ -3,6 +3,7 @@
 import json
 import os
 import sys
+import tempfile
 from dataclasses import replace
 from pathlib import Path
 
@@ -20,10 +21,11 @@ def portable_config(cfg):
 
 def install(trainer, prefix):
     import torch
+    from irodori_tts.speaker_inversion import speaker_inversion_state_dict
     from irodori_tts.training.checkpoints import DATALOADER_STATE_KEY
     from irodori_tts.training.data import select_dataloader_state_for_rank
     from irodori_tts.training.model_setup import ResumePosition
-    from safetensors.torch import load_file, save_file
+    from safetensors.torch import save_file
 
     from irodori import studio_state
 
@@ -73,10 +75,16 @@ def install(trainer, prefix):
         def _save_checkpoint(self, path, dataloader_state, runtime_state):
             if path.name.startswith("checkpoint_"):
                 path = path.with_name(prefix + path.name[len("checkpoint"):])
-            temporary = path.with_name("." + path.name)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            # These are detached FP32 CPU copies of the learned tokens. Reading a
+            # safetensors file then overwriting it keeps its storage memory-mapped
+            # on Windows, which fails with os error 1224.
+            embedding = speaker_inversion_state_dict(self.raw_model)
+            with tempfile.NamedTemporaryFile(
+                dir=path.parent, prefix="." + path.name + ".", suffix=".tmp", delete=False,
+            ) as handle:
+                temporary = Path(handle.name)
             try:
-                super()._save_checkpoint(temporary, dataloader_state, runtime_state)
-                embedding = load_file(str(temporary))
                 save_file(embedding, str(temporary), metadata={
                     "studio_model_variant": V5_MODEL,
                     "studio_base_sha256": context["base_sha256"],
