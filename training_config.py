@@ -11,6 +11,8 @@ def checkpoint_model(metadata, allowed_model_keys, variant=DEFAULT_MODEL):
     model = {k: v for k, v in model.items() if k in allowed_model_keys}
     expected = {k: profile[k] for k in ("model_dim", "num_layers", "text_tokenizer_repo")}
     expected["latent_dim"] = 32
+    if variant == V5_MODEL:
+        expected.update(speaker_dim=768, prefix_dim=768)
     if ("prefix_dim" in model) != (variant == V5_MODEL) or any(
         model.get(key) != value for key, value in expected.items()
     ):
@@ -37,7 +39,6 @@ def make_config(metadata, allowed_model_keys, defaults, records, cfg, max_text, 
         precision="bf16",
         gradient_checkpointing=True,
         speaker_inversion_enabled=True,
-        duration_loss_weight=0.0,
         save_every=min(250, cfg["steps"]),
         wandb_enabled=False,
     )
@@ -53,5 +54,5 @@ def make_config(metadata, allowed_model_keys, defaults, records, cfg, max_text, 
             dataloader_cuda_prefetch=False,
         )
         return {"model": model, "train": train, "sampling": sampling}
-    train["max_latent_steps"] = max_frames
+    train.update(duration_loss_weight=0.0, max_latent_steps=max_frames)
     return {"model": model, "train": train}

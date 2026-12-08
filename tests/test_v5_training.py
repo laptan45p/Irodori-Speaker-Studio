@@ -10,7 +10,7 @@ import pytest
 import engine
 from model_profiles import V5_MODEL, model_profile, upstream_path
 from setup_client import environment_python
-from training_config import make_config
+from training_config import checkpoint_model, make_config
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -20,7 +20,7 @@ def test_v5_config_and_clip_limit():
     model = {key: profile[key] for key in ("model_dim", "num_layers", "text_tokenizer_repo")}
     model.update(latent_dim=32, prefix_dim=768, speaker_dim=768, use_duration_predictor=True)
     metadata = {"config_json": json.dumps(model)}
-    defaults = {"max_text_len": 1024}
+    defaults = {"max_text_len": 1024, "duration_loss_weight": 0.1}
     settings = dict(model_variant=V5_MODEL, batch_size=1, accumulation=1, steps=10, lr=0.01)
     sampling = {"max_clip_frames": 1500}
     records = [{"text": "テスト", "num_frames": 1500}]
@@ -29,9 +29,20 @@ def test_v5_config_and_clip_limit():
     assert config["sampling"] == sampling
     assert "max_latent_steps" not in config["train"]
     assert config["train"]["speaker_inversion_enabled"]
+    assert config["train"]["duration_loss_weight"] == 0.1
     records[0]["num_frames"] += 1
     with pytest.raises(ValueError, match="60秒"):
         make_config(metadata, set(model), defaults, records, settings, 4, sampling)
+
+
+@pytest.mark.parametrize("key", ["speaker_dim", "prefix_dim"])
+def test_v5_rejects_incompatible_checkpoint_dimensions(key):
+    profile = model_profile(V5_MODEL)
+    model = {name: profile[name] for name in ("model_dim", "num_layers", "text_tokenizer_repo")}
+    model.update(latent_dim=32, speaker_dim=768, prefix_dim=768)
+    model[key] = 512
+    with pytest.raises(ValueError, match="v5-Smallの構成ではありません"):
+        checkpoint_model({"config_json": json.dumps(model)}, set(model), V5_MODEL)
 
 
 def test_failed_v5_training_preserves_legacy_project_and_its_resume_state(tmp_path, monkeypatch):
@@ -138,7 +149,8 @@ for index, frames in enumerate([28, 36]):
 train = dict(batch_size=1, num_workers=0, precision="fp32", max_steps=4, log_every=1,
              save_every=2, optimizer="adamw", speaker_inversion_enabled=True,
              gradient_checkpointing=True, length_bucket_enabled=True,
-             dataloader_cuda_prefetch=False, valid_ratio=0.0, valid_every=0, progress=False)
+             dataloader_cuda_prefetch=False, duration_loss_weight=0.1,
+             valid_ratio=0.0, valid_every=0, progress=False)
 (root / "config.yaml").write_text(yaml.safe_dump(dict(model=asdict(cfg), train=train)))
 """
     env = {**os.environ, "HF_HUB_OFFLINE": "1", "OMP_NUM_THREADS": "1", "PYTHONPATH": str(upstream)}
