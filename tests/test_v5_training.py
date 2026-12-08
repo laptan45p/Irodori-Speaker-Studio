@@ -34,37 +34,73 @@ def test_v5_config_and_clip_limit():
         make_config(metadata, set(model), defaults, records, settings, 4, sampling)
 
 
-def test_legacy_project_trains_v5_from_edited_media(tmp_path, monkeypatch):
+def test_failed_v5_training_preserves_legacy_project_and_its_resume_state(tmp_path, monkeypatch):
+    import soundfile as sf
+
     import app
 
-    monkeypatch.setattr(engine, "JOBS", tmp_path)
+    monkeypatch.setattr(engine, "JOBS", tmp_path / "projects")
     source = tmp_path / "source.wav"
-    source.touch()
+    sf.write(source, [0.1] * 16000, 8000)
     args = [5, 10, "large-v3", "cpu", "ja", "", 10, 0.01, 1, 1,
             "v4.safetensors", "v4.speaker.safetensors", "声"]
     settings = app.settings(*args)
     settings.pop("model_variant")
     job_id = engine.create_job([source], settings)
     job = engine.resolve_job(job_id)
-    stages = []
-    monkeypatch.setattr(engine, "save_table", lambda *_: None)
+    sf.write(job / "sources/000.wav", [0.1] * 16000, 8000)
+    engine.write(job / "rows.json", [
+        dict(id="000_00000", use=True, source=0, start=0.0, end=2.0, duration=2.0,
+             text="保存済み", confidence=1.0, note=""),
+    ])
+    engine.save_table(job_id, engine.table(job_id))
+    output = job / "output" / "v4-run"
+    output.mkdir()
+    engine.write(job / "training.json", {"output_dir": str(output), "output_prefix": "声"})
+    (output / "resume_state.pt").write_bytes(b"v4 resume state")
+    engine.write(output / "resume_info.json", {"step": 750, "target_steps": 3000})
+    before = {p.relative_to(job): p.read_bytes() for p in job.rglob("*") if p.is_file()}
 
+    edited = engine.table(job_id)
+    edited[0][2] = 0.5
+    edited[0][5] = "画面で修正した文字起こし"
+    clone_id, name, choices, *_ = app.prepare_existing_training(job_id, edited, *args, V5_MODEL)
+    clone = engine.resolve_job(clone_id)
+    assert clone_id != job_id
+    assert name == "声 (v5-Small)" and choices["value"] == clone_id
+    assert engine.table(clone_id)[0][5] == "画面で修正した文字起こし"
+    assert sf.info(clone / "clips/000_00000.wav").duration == 1.5
+    assert not (clone / "training.json").exists()
+    assert not list((clone / "output").iterdir())
+    saved = engine.read(clone / "settings.json")
+    assert saved["model_variant"] == V5_MODEL
+    assert saved["checkpoint"] == saved["initial_embedding"] == ""
+    assert saved["sources"] == [str(clone / "input/000_source.wav")]
+    assert Path(saved["sources"][0]).is_file()
+
+    stages = []
     def run_stage(project_id, stage):
-        assert project_id == job_id
-        saved = engine.read(job / "settings.json")
-        assert saved["model_variant"] == V5_MODEL
-        assert saved["checkpoint"] == saved["initial_embedding"] == ""
-        assert saved["sources"] == settings["sources"]
+        assert project_id == clone_id
         stages.append(stage)
+        if stage == "train":
+            engine.write(clone / "training.json", {
+                "model_variant": V5_MODEL,
+                "output_dir": str(clone / "output/v5-run"),
+            })
+            raise RuntimeError("v5の起動に失敗しました")
         yield stage
 
     monkeypatch.setattr(engine, "run_stage", run_stage)
-    final = tmp_path / "声_final.speaker.safetensors"
-    final.touch()
-    monkeypatch.setattr(engine, "final_embedding", lambda _: final)
-    updates = list(app.train_existing(job_id, [], *args, V5_MODEL))
+    updates = list(app.train_existing(clone_id))
     assert stages == ["encode", "train"]
-    assert "完了" in updates[-1][0]
+    assert "失敗" in updates[-1][0]
+    assert {p.relative_to(job): p.read_bytes() for p in job.rglob("*") if p.is_file()} == before
+    assert any(value == job_id and "750/3000" in label for label, value in engine.project_choices())
+    assert app.load_selected(job_id, clone_id)[-1] == "v4-Large"
+
+    # A retry from the copy keeps using that project.
+    next_args = [*args[:-3], "", "", name]
+    assert app.prepare_existing_training(clone_id, engine.table(clone_id), *next_args, V5_MODEL)[0] == clone_id
 
 
 def test_v5_cpu_training_pause_resume_and_warm_start(tmp_path):
@@ -80,8 +116,7 @@ import torch, yaml
 from safetensors.torch import save_file
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
-from tests.support import save_tiny_backbone, tiny_config, TINY_VOCAB
-from irodori_tts.model import TextToLatentRFDiT
+from tests.support import save_tiny_backbone, tiny_model, TINY_VOCAB
 from irodori_tts.checkpoint import build_export_metadata
 
 root = Path(sys.argv[1])
@@ -91,8 +126,8 @@ tokenizer = root / "tokenizer"
 PreTrainedTokenizerFast(tokenizer_object=tok, pad_token="<pad>", bos_token="<bos>",
                         unk_token="x").save_pretrained(tokenizer)
 save_tiny_backbone(tokenizer)
-cfg = tiny_config(text_tokenizer_repo=str(tokenizer), use_duration_predictor=True)
-model = TextToLatentRFDiT(cfg)
+model = tiny_model(text_tokenizer_repo=str(tokenizer), use_duration_predictor=True)
+cfg = model.cfg
 metadata = build_export_metadata(asdict(cfg), model.pretrained_text_backbone.config_dict)
 save_file(model.state_dict(), str(root / "base.safetensors"), metadata=metadata)
 rows = []

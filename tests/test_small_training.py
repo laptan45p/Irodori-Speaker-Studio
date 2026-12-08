@@ -165,9 +165,13 @@ def test_ui_wires_selection_to_start_train_and_restore(tmp_path, monkeypatch):
     demo = app.build()
     selector = next(c for c in demo.blocks.values() if getattr(c, "label", None) == "学習モデル")
     assert selector.value == DEFAULT_MODEL
-    for callback in [app.prepare_start, app.train_existing]:
+    for callback in [app.prepare_start, app.prepare_existing_training]:
         fn = next(fn for fn in demo.fns.values() if fn.fn is callback)
         assert fn.inputs[-1] is selector
+    prepare = next(fn for fn in demo.fns.values() if fn.fn is app.prepare_existing_training)
+    train = next(fn for fn in demo.fns.values() if fn.fn is app.train_existing)
+    assert train.inputs == [prepare.outputs[-1]]
+    assert prepare.outputs[-1].stateful
     for callback in [app.load_selected, app.import_transfer]:
         fn = next(fn for fn in demo.fns.values() if fn.fn is callback)
         assert selector in fn.outputs

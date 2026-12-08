@@ -147,19 +147,41 @@ def reset_model_files():
     return "", ""
 
 
-def train_existing(job_id, values, *args):
+def prepare_existing_training(job_id, values, *args):
     try:
-        engine.CANCELLED.discard(job_id)
-        engine.save_table(job_id, values)
-        cfg = engine.read(engine.resolve_job(job_id) / "settings.json")
+        job = engine.resolve_job(job_id)
+        cfg = engine.read(job / "settings.json")
         updated = settings(*args)
-        if cfg.get("model_variant", DEFAULT_MODEL) != updated["model_variant"]:
+        saved_model = cfg.get("model_variant", DEFAULT_MODEL)
+        training_path = job / "training.json"
+        trained_model = (
+            engine.read(training_path).get("model_variant", DEFAULT_MODEL)
+            if training_path.is_file() else saved_model
+        )
+        if updated["model_variant"] != saved_model or saved_model != trained_model:
             for field in ("checkpoint", "initial_embedding"):
                 if updated[field] == cfg.get(field):
                     updated[field] = ""
-        engine.rename_project(job_id, updated.pop("project_name"))
-        cfg.update(updated)
-        engine.write(engine.resolve_job(job_id) / "settings.json", cfg)
+            job_id, name = engine.copy_project_for_training(job_id, values, {**cfg, **updated})
+            return (
+                job_id, name, gr.update(choices=engine.project_choices(), value=job_id),
+                f"分割済み素材を「{name}」に複製しました。学習を開始します。",
+                None, "", updated["checkpoint"], updated["initial_embedding"], job_id,
+            )
+        engine.save_table(job_id, values)
+        name = engine.rename_project(job_id, updated.pop("project_name"))
+        engine.write(job / "settings.json", {**cfg, **updated})
+        engine.CANCELLED.discard(job_id)
+        return (
+            job_id, name, gr.skip(), "学習を開始します。",
+            gr.skip(), gr.skip(), gr.skip(), gr.skip(), job_id,
+        )
+    except Exception as exc:
+        raise gr.Error(str(exc)) from exc
+
+
+def train_existing(job_id):
+    try:
         for stage in ["encode", "train"]:
             for log in engine.run_stage(job_id, stage):
                 yield log, gr.skip()
@@ -451,7 +473,7 @@ def build():
                 language = gr.Textbox("ja", label="言語（日本語: ja / 空欄: 自動）")
         with gr.Accordion("Speaker Inversion設定", open=True):
             model_variant = gr.Dropdown(list(MODEL_PROFILES), value=DEFAULT_MODEL, label="学習モデル")
-            gr.Markdown("モデルを切り替えると基盤モデルと追加学習用埋め込みのパスが空欄になります。v4からv5へは分割済み素材から学習できます。追加学習・推論には埋め込みを作ったときと同じ基盤モデルを使ってください。")
+            gr.Markdown("保存済みプロジェクトで学習モデルを変えると、分割済み素材を別プロジェクトに複製して学習します。追加学習・推論には埋め込みを作ったときと同じ基盤モデルを使ってください。")
             caption = gr.Textbox("", label="声・スタイルの説明（任意・v5では話し方）")
             with gr.Row():
                 steps = gr.Number(3000, precision=0, label="学習ステップ数")
@@ -570,6 +592,7 @@ def build():
         # training settings. New projects get a different ID and are polled.
         initial_rendered = poll_results(initial_project, {})[-1] if initial_project else {}
         rendered = gr.State(initial_rendered if isinstance(initial_rendered, dict) else {})
+        training_target = gr.State()
         result_timer = gr.Timer(2.0)
         split_button.click(
             split_material, [job_id, table, clip, split_seconds, left_text, right_text],
@@ -596,12 +619,20 @@ def build():
             refresh_results, job_id, [table, clip, audio, logs, saved_project],
             queue=False, show_progress="minimal",
         )
-        train_button.click(
-            train_existing,
+        training_prepared = train_button.click(
+            prepare_existing_training,
             [job_id, table] + config_inputs,
-            [logs, download],
+            [job_id, project_name, saved_project, logs, download, migration_checkpoint,
+             checkpoint, embedding, training_target],
             concurrency_id="work",
             concurrency_limit=1,
+        )
+        training_prepared.success(
+            project_sources, job_id, files, queue=False, show_progress="hidden",
+        )
+        training_prepared.success(
+            train_existing, training_target, [logs, download],
+            concurrency_id="work", concurrency_limit=1,
         )
         save_button.click(save_selected, [job_id, table, clip],
                           [table, logs, clip, audio, rendered], concurrency_id="work").success(
