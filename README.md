@@ -1,7 +1,7 @@
 # Irodori Speaker Studio
 
 複数の音声ファイルを読み込み、文字起こし・文脈に沿った分割・DACVAE変換・
-Irodori-TTS **v4 Large / v4.1 Small** のSpeaker Inversion学習まで実行する日本語GUIクライアントです。
+Irodori-TTS **v4-Large / v4.1-Small / v5-Small** のSpeaker Inversion学習まで実行する日本語GUIクライアントです。
 Pythonソース版です。Windowsのコマンドプロンプトで直接起動できます。WSL2は不要です。
 Linux/RunPodの起動にも引き続き対応します。
 
@@ -16,7 +16,7 @@ Linux/RunPodの起動にも引き続き対応します。
 - 秒数外の素材も自動的に学習対象に含めます。「使用」をOFFにして個別除外可能。
 - 音声を試聴し、開始/終了秒と文字起こしを編集可能。
 - 「分割して確認」「分割から学習まで一括実行」の2モード。
-- 学習モデルをv4-Large / v4.1-Smallから選択し、非量子化モデルを初回に取得。ローカルモデル指定も可能。
+- 学習モデルをv4-Large / v4.1-Small / v5-Smallから選択し、非量子化モデルを初回に取得。ローカルモデル指定も可能。
 - 公式DACVAEの正規化（-16dB）と決定的エンコードを使用。
 - モデル本体を固定し、16個の話者埋め込みトークンだけを学習。
 - 途中停止、保存プロジェクト再読込、保存済み話者埋め込みからの追加学習。
@@ -57,7 +57,8 @@ start.bat
 python3 setup_client.py
 ```
 
-学習用にはuvが専用のPython 3.11環境を用意します。普段使っているPythonのバージョンは変更しません。
+uvがGUI・v4用のPython 3.11環境（`irodori/.venv`）とv5学習用のPython 3.12環境（`irodori_v5/.venv`）を用意します。
+既存版から更新した場合も、v5を使う前に `setup.bat` を実行してください。
 起動後のURLは **http://127.0.0.1:7865** です。自動でブラウザーが開かなければ手動で開いてください。
 
 環境を再確認したい場合は `check_environment.bat` をダブルクリックします。
@@ -77,7 +78,7 @@ Windows用TorchCodecの要件: https://github.com/meta-pytorch/torchcodec#instal
 - 日本語ログのUTF-8入出力を指定。
 - 学習は親workerを残したまま起動し、停止時は `taskkill /T` で学習プロセスも停止。
 - 空白を含むパスをコマンド文字列へ展開せず、Pythonの引数配列で扱います。
-- 公式依存関係は凍結されたuv.lockを使い、Python 3.11・CUDA 12.8を導入。
+- 公式依存関係は凍結されたuv.lockを使い、CUDA 12.8版PyTorchを導入。
 
 ## Linux / RunPodでの起動
 
@@ -100,7 +101,7 @@ bash start.sh
 
 `venv`がなければUbuntuの`python3-venv`パッケージが必要です。
 セットアップは同梱した公式リポジトリのCUDA 12.8依存環境を作り、その環境へ
-GUIと文字起こし用の依存パッケージを追加します。Python 3.11はuvが用意します。
+GUIと文字起こし用の依存パッケージを追加します。v5学習用には別のPython 3.12環境を作成します。
 
 起動後、ブラウザーで **http://127.0.0.1:7865** を開きます。
 
@@ -142,17 +143,20 @@ CPUでのlarge-v3文字起こしには時間がかかります。速度優先な
 Whisper CUDA実行にはCUDA 12のcuBLASとcuDNN 9が必要です。
 GPU文字起こしのライブラリーエラーが出る場合はCPUを選択できます。
 
-「学習モデル」で `v4-Large` または `v4.1-Small` を選びます（初期値はLarge）。
+「学習モデル」で `v4-Large`、`v4.1-Small`、`v5-Small` を選びます（初期値はv4-Large）。
 「選択モデルのmodel.safetensorsのパス」は**実行しているPC上のパス**です。
-空欄なら選択に応じて `Aratako/Irodori-TTS-v4-Large` または
-`Aratako/Irodori-TTS-v4.1-Small` の `model.safetensors` を取得します。
-量子化モデルは学習には使用できません。ローカルモデルは選択したモデルと構成が一致する必要があります。
+空欄なら選択した公式モデルの `model.safetensors` を取得します。ローカルで指定する場合、
+v5-Smallには非量子化のRF版を選びます。学習には選択した基盤モデルと同じ構成が必要です。
 
 Smallでも同じ素材の分割・修正、Speaker Inversionの新規学習・追加学習、保存して中断・再開、
 別PCへの移行を利用できます。モデル選択はプロジェクトと学習記録に保存されます。
 既存のモデル選択がないプロジェクトはLargeとして扱います。
 追加学習用の埋め込みと推論時の基盤モデルは、学習時と同じものを使用してください。
-LargeとSmallの話者埋め込みは相互利用できません。SmallでもCUDA・BF16対応GPUが必要です。
+v4-Largeのプロジェクトをv5へ移すには、保存済みプロジェクトを開き、学習モデルを
+`v5-Small` に変えて「修正を保存して新しい学習」を押します。モデルを切り替えると旧モデルと
+追加学習用埋め込みのパスが空欄になります。分割済みの音声と文字起こしが使われます。
+v5の「声・スタイルの説明」は任意のStyleキャプションです。60秒を超えるクリップは分割してください。
+Studioのv5出力は学習元のモデル情報を持ちます。外部の埋め込みを使う場合は学習元を確認してください。
 
 ## 分割の考え方
 
@@ -252,7 +256,7 @@ CUDAの非決定的な演算があるため、保存状態を復元してもGPU�
 ## 学習した声を使う
 
 ZIP内の `output/<実行ID>/checkpoint_final.speaker.safetensors` が話者埋め込みです。
-学習に使用した同じ基盤モデル（Large / Small）と組み合わせて使います。
+学習に使用した同じ基盤モデルと組み合わせて使います。
 `training.json`にその基盤モデルのパスを記録しています。
 
 ```bash
@@ -262,6 +266,8 @@ irodori/.venv/bin/python irodori/infer.py \
   --text 'こんにちは。学習した声のテストです。' \
   --output-wav sample.wav
 ```
+
+v5-Smallで学習した場合は、上のコマンドの2か所の `irodori/` を `irodori_v5/` に置き換えます。
 
 ## 公式コードとの対応
 
@@ -280,9 +286,12 @@ v4 Large専用のSpeaker Inversion YAMLがこの公式版にはないため、
 config_jsonメタデータから取得**します。Large・Smallそれぞれのモデル寸法を保持します。
 チェックポイントに含まれるduration predictorの構造も保持します。
 
-文脈を優先した長い素材が公式Datasetの長さ制限で切り捨てられないよう、
+v4では文脈を優先した長い素材が公式Datasetの長さ制限で切り捨てられないよう、
 max_latent_stepsは実際の最長潜在表現、max_text_lenは実際の最長トークン数に合わせます。
 音声変換と学習は公式API/公式train.pyを使用します。
+
+v5はセットアップ時に公式コミット `2cb61fbec0594815809cb59ed01487b1c7157060` を取得します。
+Studioの中断・再開は `v5_trainer.py` を通じて実装しています。
 
 ## 検証の範囲
 

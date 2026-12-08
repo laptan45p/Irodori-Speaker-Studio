@@ -2,6 +2,7 @@
 /projects/
 /models/
 /downloads/
+/irodori_v5/
 *.safetensors
 *.pt
 *.pth

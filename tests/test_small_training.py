@@ -11,7 +11,7 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import engine
 import worker
-from model_profiles import DEFAULT_MODEL, MODEL_PROFILES, model_profile
+from model_profiles import DEFAULT_MODEL, MODEL_PROFILES, V5_MODEL, model_profile
 from training_config import make_config
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,7 +22,7 @@ def base_config(variant):
     return yaml.safe_load((ROOT / "irodori/configs" / filename).read_text(encoding="utf-8"))["model"]
 
 
-@pytest.mark.parametrize("variant", MODEL_PROFILES)
+@pytest.mark.parametrize("variant", [variant for variant in MODEL_PROFILES if variant != V5_MODEL])
 def test_architecture_and_duration_are_preserved(variant):
     model = base_config(variant)
     defaults = yaml.safe_load((ROOT / "irodori/configs/train_v4_small_speaker_inversion.yaml").read_text(encoding="utf-8"))["train"]
@@ -62,7 +62,7 @@ def test_ui_settings_restore_selection_including_legacy(variant, tmp_path, monke
     assert restored[-2] == "声"
 
 
-@pytest.mark.parametrize("variant", MODEL_PROFILES)
+@pytest.mark.parametrize("variant", [variant for variant in MODEL_PROFILES if variant != V5_MODEL])
 def test_worker_download_config_and_provenance(variant, tmp_path, monkeypatch):
     import torch
     from irodori_tts.tokenizer import PretrainedTextTokenizer

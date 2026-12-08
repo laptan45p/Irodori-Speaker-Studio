@@ -10,7 +10,9 @@ import time
 import uuid
 from pathlib import Path
 
+from model_profiles import DEFAULT_MODEL, MODEL_PROFILES, V5_MODEL, upstream_path
 from portability import output_path
+from setup_client import environment_python
 
 ROOT = Path(__file__).resolve().parent
 JOBS = Path(os.environ.get("IRODORI_JOBS", ROOT / "projects")).resolve()
@@ -188,8 +190,16 @@ def run_stage(job_id, stage):
             stage_message(output, job_id, label + " 開始 / ログ: " + str(log))
             console = ConsoleLog(log, offset)
             console.forward()
+            python = sys.executable
+            if stage in ("encode", "train", "resume"):
+                record_path = job / ("training.json" if stage == "resume" else "settings.json")
+                if record_path.is_file() and read(record_path).get("model_variant", DEFAULT_MODEL) == V5_MODEL:
+                    v5_python = environment_python(upstream_path(ROOT, V5_MODEL))
+                    if not v5_python.is_file():
+                        raise RuntimeError("v5の学習環境がありません。setup.bat（Linuxでは setup_client.py）を実行してください。")
+                    python = str(v5_python)
             process = subprocess.Popen(
-                [sys.executable, "-u", str(ROOT / "worker.py"), stage, str(job)],
+                [python, "-u", str(ROOT / "worker.py"), stage, str(job)],
                 stdout=output,
                 stderr=subprocess.STDOUT,
                 **process_options(),
@@ -468,8 +478,7 @@ def bundle(job_id, portable=False):
             "rows.json",
             "warnings.json",
             "manifest.jsonl",
-            "train_large_speaker.yaml",
-            "train_small_speaker.yaml",
+            *(profile["config_file"] for profile in MODEL_PROFILES.values()),
             "provenance.json",
             "training.json",
             "run.log",
