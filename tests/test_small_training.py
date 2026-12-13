@@ -63,6 +63,7 @@ def test_ui_settings_restore_selection_including_legacy(variant, tmp_path, monke
 
 
 @pytest.mark.parametrize("variant", [variant for variant in MODEL_PROFILES if variant != V5_MODEL])
+@pytest.mark.usefixtures("empty_model_cache")
 def test_worker_download_config_and_provenance(variant, tmp_path, monkeypatch):
     import torch
     from irodori_tts.tokenizer import PretrainedTextTokenizer
@@ -102,6 +103,7 @@ def test_worker_download_config_and_provenance(variant, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("variant", [None, *MODEL_PROFILES])
+@pytest.mark.usefixtures("empty_model_cache")
 def test_resume_download_uses_saved_training_selection(variant, tmp_path, monkeypatch):
     profile = model_profile(variant or DEFAULT_MODEL)
     output = tmp_path / "output/run"
@@ -195,3 +197,50 @@ def test_resume_identity_hashes_saved_model_config(variant, tmp_path, monkeypatc
     identity = worker.training_identity(tmp_path, checkpoint)
     expected = model_profile(variant or DEFAULT_MODEL)["config_file"]
     assert identity["config_sha256"] == studio_state.digest(tmp_path / expected)
+
+
+@pytest.fixture
+def empty_model_cache(tmp_path, monkeypatch):
+    monkeypatch.setattr("huggingface_hub.constants.HF_HUB_CACHE", str(tmp_path / "hub"))
+    make_snapshot(tmp_path)
+
+
+def make_snapshot(directory):
+    (directory / "tokenizer").mkdir(parents=True)
+    for name in ("model.safetensors", "tokenizer/tokenizer.json", "tokenizer/tokenizer_config.json"):
+        (directory / name).write_bytes(b"data")
+
+
+@pytest.mark.parametrize("variant", list(MODEL_PROFILES))
+def test_cache_first_and_manual_update(variant, tmp_path, monkeypatch, empty_model_cache):
+    import app
+    from model_profiles import resolve_model
+
+    repo = model_profile(variant)["repo"]
+    root = tmp_path / "hub" / ("models--" + repo.replace("/", "--"))
+    old = root / "snapshots/old"
+    new = root / "snapshots/new"
+    make_snapshot(old)
+    make_snapshot(new)
+    (root / "refs").mkdir()
+    ref = root / "refs/main"
+    ref.write_text("new")
+    (new / "model.safetensors").write_bytes(b"")
+    calls = []
+
+    def download(name, **kwargs):
+        calls.append(name)
+        (new / "model.safetensors").write_bytes(b"new")
+        return str(new)
+
+    monkeypatch.setattr("huggingface_hub.snapshot_download", download)
+    monkeypatch.setattr("huggingface_hub.HfApi.model_info",
+                        lambda self, name: calls.append("check") or SimpleNamespace(sha="new"))
+    assert resolve_model(variant).parent == old
+    assert "パス指定中" in app.update_model(variant, "custom.safetensors")
+    assert not calls
+    assert "最新版を確認しました" in app.update_model(variant, "")
+    assert resolve_model(variant).parent == new
+    assert resolve_model(variant, update=True).parent == new
+    assert calls == ["check", repo, "check"]
+    assert (old / "model.safetensors").read_bytes() == b"data"

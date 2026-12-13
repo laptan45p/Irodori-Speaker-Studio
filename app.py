@@ -5,8 +5,18 @@ import gradio as gr
 
 import engine
 from hf_access import check_access
-from model_profiles import DEFAULT_MODEL, MODEL_PROFILES, model_profile
+from model_profiles import DEFAULT_MODEL, MODEL_PROFILES, model_profile, resolve_model
 from portability import basename
+
+
+def update_model(variant, checkpoint):
+    if checkpoint.strip():
+        return "パス指定中は指定ファイルを優先します。自動選択のモデルを更新するにはパスを空欄にしてください。"
+    try:
+        path = resolve_model(variant, update=True)
+    except Exception as error:
+        return f"{variant} の更新に失敗しました（{type(error).__name__}）。接続と空き容量を確認してください。"
+    return f"{variant} 最新版を確認しました。保存先: {path}"
 
 
 def settings(
@@ -482,9 +492,12 @@ def build():
                 accumulation = gr.Number(1, precision=0, label="勾配蓄積回数")
             with gr.Row():
                 checkpoint = gr.Textbox(
-                    "", label="選択モデルのmodel.safetensorsのパス（空欄なら自動取得）", scale=5
+                    "", label="選択モデルのmodel.safetensorsのパス（空欄なら保存済みを優先）", scale=5
                 )
                 select_model = gr.Button("モデルファイルを選択", scale=1)
+            refresh_model = gr.Button("選択した基盤モデルを最新版に更新（大容量の通信が発生する場合があります）")
+            model_status = gr.Textbox(label="基盤モデルの更新結果", interactive=False)
+            refresh_model.click(update_model, [model_variant, checkpoint], model_status, concurrency_id="work")
             with gr.Row():
                 embedding = gr.Textbox("", label="追加学習する.speaker.safetensorsのパス（任意）", scale=5)
                 select_embedding = gr.Button("話者埋め込みを選択", scale=1)

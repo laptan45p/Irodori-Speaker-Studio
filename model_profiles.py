@@ -1,5 +1,7 @@
 """Supported base models; missing selections in old projects mean Large."""
 
+from pathlib import Path
+
 DEFAULT_MODEL = "v4-Large"
 V5_MODEL = "v5-Small"
 V5_UPSTREAM_URL = "https://github.com/Aratako/Irodori-TTS.git"
@@ -38,3 +40,48 @@ def model_profile(variant=DEFAULT_MODEL):
     if variant not in MODEL_PROFILES:
         raise ValueError("未対応の学習モデルです。学習モデルを選び直してください。")
     return MODEL_PROFILES[variant]
+
+
+def cached_model(repo):
+    """Read only this repository's snapshots, including older complete revisions."""
+    from huggingface_hub import constants
+
+    root = Path(constants.HF_HUB_CACHE) / ("models--" + repo.replace("/", "--"))
+    try:
+        current = (root / "refs/main").read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        current = ""
+    snapshots = (root / "snapshots").glob("*")
+    candidates = sorted((p for p in snapshots if p.is_dir()),
+                        key=lambda p: (p.name == current, p.stat().st_mtime_ns), reverse=True)
+    for directory in candidates:
+        if complete_model(directory):
+            return directory / "model.safetensors"
+    return None
+
+
+def complete_model(directory):
+    files = ("model.safetensors", "tokenizer/tokenizer.json", "tokenizer/tokenizer_config.json")
+    return all((directory / name).is_file() and (directory / name).stat().st_size for name in files)
+
+
+def resolve_model(variant, *, update=False):
+    from huggingface_hub import HfApi, snapshot_download
+
+    repo = model_profile(variant)["repo"]
+    local = cached_model(repo)
+    if local and not update:
+        print(f"{variant} ローカルモデルを使用: {local}", flush=True)
+        return local
+    if update:
+        # snapshot_download alone can silently return a stale cache when offline.
+        latest = HfApi().model_info(repo).sha
+        if local and local.parent.name == latest:
+            return local
+    print(f"{variant} 基盤モデルをダウンロード中（大容量）", flush=True)
+    directory = Path(snapshot_download(repo, allow_patterns=["model.safetensors", "tokenizer/*"]))
+    if update and directory.name != latest:
+        raise RuntimeError("最新版を確認できませんでした。接続を確認して再試行してください。")
+    if not complete_model(directory):
+        raise RuntimeError("基盤モデルまたはトークナイザーの取得が不完全です。")
+    return directory / "model.safetensors"

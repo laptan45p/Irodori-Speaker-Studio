@@ -12,7 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 UPSTREAM = ROOT / "irodori"
 sys.path.insert(0, str(UPSTREAM))
-from model_profiles import DEFAULT_MODEL, V5_MODEL, V5_UPSTREAM_COMMIT, model_profile, upstream_path
+from model_profiles import DEFAULT_MODEL, V5_MODEL, V5_UPSTREAM_COMMIT, model_profile, resolve_model, upstream_path
 from segmentation import Word, acoustic_bounds, segment_words
 
 
@@ -150,7 +150,6 @@ def encode(job):
 def train(job):
     import torch
     import yaml
-    from huggingface_hub import snapshot_download
     from irodori_tts.config import ModelConfig
     from safetensors import safe_open
 
@@ -166,13 +165,9 @@ def train(job):
         checkpoint = str(Path(checkpoint).expanduser().resolve())
         if not Path(checkpoint).is_file() or Path(checkpoint).suffix != ".safetensors":
             raise ValueError(f"{variant}の非量子化model.safetensorsを指定してください。")
+        print(f"{variant} 指定されたローカルモデルを使用: {checkpoint}", flush=True)
     else:
-        print(f"{variant}をダウンロードします（初回のみ・大容量）", flush=True)
-        directory = snapshot_download(
-            profile["repo"],
-            allow_patterns=["*.json", "*.safetensors", "tokenizer/*", "*.model"],
-        )
-        checkpoint = str(Path(directory) / "model.safetensors")
+        checkpoint = str(resolve_model(variant))
     # Preserve the selected checkpoint's architecture, including its duration predictor.
     with safe_open(checkpoint, framework="pt", device="cpu") as f:
         metadata = f.metadata() or {}
@@ -336,10 +331,9 @@ def resume(job):
     if not Path(checkpoint).is_file():
         if request.get("checkpoint", "").strip():
             raise ValueError("移行先モデルのパスが見つかりません。")
-        from huggingface_hub import snapshot_download
-        print(f"移行先で{variant}を取得します（キャッシュがあれば再利用）", flush=True)
-        checkpoint = str(Path(snapshot_download(model_profile(variant)["repo"],
-                        allow_patterns=["model.safetensors", "tokenizer/*"])) / "model.safetensors")
+        checkpoint = str(resolve_model(variant))
+    else:
+        print(f"{variant} 再開用のローカルモデルを使用: {checkpoint}", flush=True)
     context = training_identity(job, checkpoint)
     changed = verify_context(record, context, request.get("allow_environment_change", False))
     command = resume_command(record, job, checkpoint, ROOT, upstream_path(ROOT, variant), sys.executable)
